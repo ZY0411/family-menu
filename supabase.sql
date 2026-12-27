@@ -74,3 +74,16 @@ alter publication supabase_realtime add table dishes;
 alter publication supabase_realtime add table dish_costs;
 alter publication supabase_realtime add table meal_logs;
 alter publication supabase_realtime add table reviews;
+
+--旧版 Supabase 项目创建表时会自动给 anon 授权，但新项目（2026 年 5 月 30 日后创建）默认不再自动授权。
+-- 给 anon 角色授予四张表的读写权限
+grant select, insert, update, delete on table public.dishes to anon;
+grant select, insert, update, delete on table public.dish_costs to anon;
+grant select, insert, update, delete on table public.meal_logs to anon;
+grant select, insert, update, delete on table public.reviews to anon;
+
+-- 给 authenticated 角色同样授权（备用，当前页面用 anon key）
+grant select, insert, update, delete on table public.dishes to authenticated;
+grant select, insert, update, delete on table public.dish_costs to authenticated;
+grant select, insert, update, delete on table public.meal_logs to authenticated;
+grant select, insert, update, delete on table public.reviews to authenticated;
