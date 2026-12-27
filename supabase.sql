@@ -75,7 +75,7 @@ alter publication supabase_realtime add table dish_costs;
 alter publication supabase_realtime add table meal_logs;
 alter publication supabase_realtime add table reviews;
 
---旧版 Supabase 项目创建表时会自动给 anon 授权，但新项目（2026 年 5 月 30 日后创建）默认不再自动授权。
+--7.旧版 Supabase 项目创建表时会自动给 anon 授权，但新项目（2026 年 5 月 30 日后创建）默认不再自动授权。
 -- 给 anon 角色授予四张表的读写权限
 grant select, insert, update, delete on table public.dishes to anon;
 grant select, insert, update, delete on table public.dish_costs to anon;
@@ -87,3 +87,31 @@ grant select, insert, update, delete on table public.dishes to authenticated;
 grant select, insert, update, delete on table public.dish_costs to authenticated;
 grant select, insert, update, delete on table public.meal_logs to authenticated;
 grant select, insert, update, delete on table public.reviews to authenticated;
+
+-- ============================================================
+-- 家庭码迁移脚本
+-- 执行前：把 'FU' 全部替换成你自己的家庭码
+-- ============================================================
+
+-- 1. 四张表各加 family_code 列
+alter table dishes add column if not exists family_code text;
+alter table dish_costs add column if not exists family_code text;
+alter table meal_logs add column if not exists family_code text;
+alter table reviews add column if not exists family_code text;
+
+-- 2. 把现有数据的 family_code 统一改成你的码
+--    只更新 family_code 为空的行，避免重复执行时覆盖
+update dishes set family_code = 'FU' where family_code is null;
+update dish_costs set family_code = 'FU' where family_code is null;
+update meal_logs set family_code = 'FU' where family_code is null;
+update reviews set family_code = 'FU' where family_code is null;
+
+-- 3. 给 family_code 建索引，查询时按码过滤会快很多
+create index if not exists idx_dishes_family on dishes(family_code);
+create index if not exists idx_costs_family on dish_costs(family_code);
+create index if not exists idx_logs_family on meal_logs(family_code);
+create index if not exists idx_reviews_family on reviews(family_code);
+
+-- 4. RLS 策略保持宽松（using true），隔离靠前端强制过滤
+--    如果之前已经建过策略，这里不用重复执行
+--    确认策略存在即可
