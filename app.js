@@ -1,39 +1,46 @@
 // ============================================================
 // 付氏菜谱 · 前端逻辑 app.js
 // 数据层：Supabase（PostgreSQL + Realtime）
-// 依赖：supabase-js v2（在 index.html 里通过 CDN 引入）
+// 隔离机制：所有读写强制带 family_code 过滤
+// 依赖：supabase-js v2（本地 supabase.js 引入）
 // ============================================================
 
 // ---------- 0. 初始化 Supabase 客户端 ----------
-// window.supabase 是 CDN 脚本挂到全局的对象，createClient 是它上面的方法
 const { createClient } = window.supabase;
 const db = createClient(
   window.FAMILY_MENU_CONFIG.supabaseUrl,
   window.FAMILY_MENU_CONFIG.supabaseAnonKey
 );
 
+// ---------- 0.5 家庭码：从 URL 或 localStorage 读取 ----------
+/**
+ * 家庭码来源优先级：
+ * 1. URL 参数 ?f=XXXX
+ * 2. localStorage 里存的
+ * 3. config.js 里的 defaultFamilyCode
+ * 首次读取后统一存进 localStorage，方便下次直接用
+ */
+function resolveFamilyCode() {
+  const urlCode = new URLSearchParams(location.search).get('f');
+  const stored = localStorage.getItem('family_code');
+  const code = (urlCode || stored || window.FAMILY_MENU_CONFIG.defaultFamilyCode || '').toUpperCase();
+  if (code) localStorage.setItem('family_code', code);
+  return code;
+}
+const FAMILY_CODE = resolveFamilyCode();
+
 // ---------- 1. 全局状态 ----------
-// dishes 仍然保留为数组，但内容来自数据库，不是写死的
 let dishes = [];
-// reviews 当前菜品详情页用，按需加载
 let reviews = [];
-// 点菜是临时状态，不存数据库，刷新即清空
 let orders = {};
 let currentCategory = '全部';
 let currentDishId = null;
-// 日历当前显示的年份和月份（0-11）
-let calYear = 2026, calMonthIdx = 11;
-// 统计时间范围
-let statMode = 'all', statYear = 2026, statMonth = 11, statDay = 24;
-// 详情页食用历史是否展开
+let calYear = new Date().getFullYear(), calMonthIdx = new Date().getMonth();
+let statMode = 'all', statYear = new Date().getFullYear(), statMonth = new Date().getMonth(), statDay = new Date().getDate();
 let historyExpanded = false;
-// 添加/编辑弹层状态
-let editingDishId = null;        // null 表示新增，有值表示编辑该 id
-let pendingDishImage = null;     // 待保存的菜品图片 base64
-// 评论待上传图片
+let editingDishId = null;
+let pendingDishImage = null;
 let pendingImage = null;
-// 家庭码（原型阶段保留，真实同步靠 Supabase 不需要家庭码）
-let familyCode = null, syncConnected = false;
 
 const EMOJIS = ['🍅','🥘','🍜','🥗','🍲','🍳','🥟','🍚'];
 const COLORS = ['#fde8d8','#f5dcd0','#e3eef5','#e6f2e0','#f7ecd8'];
@@ -48,7 +55,6 @@ function toast(msg) {
 function fmtDate(d) { return `${d.getMonth()+1}月${d.getDate()}日`; }
 function pad2(n) { return String(n).padStart(2, '0'); }
 function dishById(id) { return dishes.find(d => d.id === id); }
-// 单份成本 = 该菜所有配菜和佐料金额之和
 function unitCost(d) { return d.costs.reduce((s, c) => s + Number(c.cost || 0), 0); }
 
 // ---------- 3. 视图切换 ----------
@@ -56,7 +62,6 @@ function showView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
   const tabbar = document.getElementById('tabbar');
-  // 详情页隐藏底部 tab 和悬浮加号
   if (name === 'detail') {
     tabbar.style.display = 'none';
   } else {
@@ -64,7 +69,6 @@ function showView(name) {
     document.querySelectorAll('.tab-item').forEach(t =>
       t.classList.toggle('active', t.dataset.tab === name));
   }
-  // 悬浮加号只在菜单页显示
   document.getElementById('fabBtn').style.display = name === 'menu' ? 'flex' : 'none';
   if (name === 'menu') renderMenu();
   if (name === 'table') renderTable();
@@ -72,29 +76,35 @@ function showView(name) {
   window.scrollTo(0, 0);
 }
 
-// ---------- 4. 数据加载（Supabase → 内存） ----------
-/**
- * 从 Supabase 加载全部菜品及其成本明细。
- * 为什么分两次查：dishes 和 dish_costs 是两张表，先拿菜品再按 dish_id 分组拼回去。
- * 数据量小（几十道菜），全量拉取最简单，不用分页。
- */
+// ---------- 4. 数据加载（全部带 family_code 过滤） ----------
 async function loadDishes() {
+  // 只拉当前家庭码的菜品
   const { data: dishRows, error: e1 } = await db
-    .from('dishes').select('*').order('created_at', { ascending: true });
+    .from('dishes')
+    .select('*')
+    .eq('family_code', FAMILY_CODE)
+    .order('created_at', { ascending: true });
   if (e1) { console.error(e1); toast('加载菜品失败'); return; }
 
-  const { data: costRows, error: e2 } = await db.from('dish_costs').select('*');
+  // 只拉当前家庭码的成本明细
+  const { data: costRows, error: e2 } = await db
+    .from('dish_costs')
+    .select('*')
+    .eq('family_code', FAMILY_CODE);
   if (e2) { console.error(e2); toast('加载成本明细失败'); return; }
 
-  // 把 costRows 按 dish_id 分组，挂到每个 dish 的 costs 字段上
+  // 只拉当前家庭码的食用记录
+  const { data: logRows } = await db
+    .from('meal_logs')
+    .select('*')
+    .eq('family_code', FAMILY_CODE);
+
   const costMap = {};
   (costRows || []).forEach(c => {
     if (!costMap[c.dish_id]) costMap[c.dish_id] = [];
     costMap[c.dish_id].push(c);
   });
 
-  // 每道菜还要带上它的食用日期列表（logs），用于卡片"最近"和日历/统计
-  const { data: logRows } = await db.from('meal_logs').select('*');
   const logMap = {};
   (logRows || []).forEach(l => {
     if (!logMap[l.dish_id]) logMap[l.dish_id] = [];
@@ -104,16 +114,16 @@ async function loadDishes() {
   dishes = (dishRows || []).map(d => ({
     ...d,
     costs: costMap[d.id] || [],
-    logs: (logMap[d.id] || []).sort().reverse(),  // 倒序，logs[0] 就是最近一次
+    logs: (logMap[d.id] || []).sort().reverse(),
   }));
 }
 
-/**
- * 加载某道菜的评论，倒序返回。
- */
 async function loadReviews(dishId) {
   const { data, error } = await db
-    .from('reviews').select('*').eq('dish_id', dishId)
+    .from('reviews')
+    .select('*')
+    .eq('dish_id', dishId)
+    .eq('family_code', FAMILY_CODE)
     .order('created_at', { ascending: false });
   if (error) { console.error(error); return []; }
   return data || [];
@@ -133,7 +143,6 @@ function renderMenu() {
   document.getElementById('dishGrid').innerHTML = list.map(d => {
     const last = d.logs.length ? d.logs[0] : '还没做过';
     const qty = orders[d.id] || 0;
-    // 有图片用图片，没图片用 emoji
     const thumb = d.image ? `<img src="${d.image}">` : d.emoji;
     return `<div class="dish-card">
       <div class="dish-thumb" style="background:${d.color}" onclick="openDetail(${d.id})">
@@ -149,33 +158,24 @@ function renderMenu() {
   }).join('');
 }
 function setCategory(c) { currentCategory = c; renderMenu(); }
-// 点菜只改内存里的 orders，不写数据库
 function changeQty(id, delta) {
   orders[id] = Math.max(0, (orders[id] || 0) + delta);
   if (orders[id] === 0) delete orders[id];
   renderMenu();
 }
 
-// ---------- 6. 餐桌页：备菜清单 + 成本汇总 ----------
-// 模糊量词，命中则合并时显示"适量"
+// ---------- 6. 餐桌页 ----------
 const VAGUE_WORDS = ['适量','少量','少许','若干','一点','些许','按需'];
 function isVagueAmount(amount) {
   if (!amount) return true;
   return VAGUE_WORDS.some(w => amount.includes(w));
 }
-// 把"3个""500g"解析成 {num:3, unit:'个'}
 function parseAmount(amount) {
   if (!amount) return null;
   const m = amount.match(/^(\d+(?:\.\d+)?)(.*)$/);
   if (!m) return null;
   return { num: parseFloat(m[1]), unit: m[2] || '' };
 }
-/**
- * 合并同一种食材在多道菜里的用量。
- * entries: [{amount:'3个', qty:2}, ...]，qty 是所点份数
- * 返回 { text: '6个', qty: 总份数 }
- * 规则：任一条是模糊量 → 输出"适量"；全部数值且单位一致 → 累加；单位不一致 → 拼接
- */
 function mergeAmount(entries) {
   const totalQty = entries.reduce((s, e) => s + e.qty, 0);
   if (entries.some(e => isVagueAmount(e.amount))) return { text: '适量', qty: totalQty };
@@ -216,7 +216,6 @@ function renderTable() {
     }).join('');
   }
 
-  // 配菜和佐料分别收集，各自合并
   const ingMap = {}, seaMap = {};
   entries.forEach(([id, qty]) => {
     const d = dishById(Number(id));
@@ -258,7 +257,7 @@ function renderTable() {
 }
 function clearOrders() { orders = {}; renderTable(); toast('已清空'); }
 
-// ---------- 7. 菜品详情页 ----------
+// ---------- 7. 详情页 ----------
 async function openDetail(id) {
   currentDishId = id;
   historyExpanded = false;
@@ -275,7 +274,6 @@ async function openDetail(id) {
 
   renderDetailHistory();
 
-  // 成本明细：配菜、佐料分组，带数量列
   const ing = d.costs.filter(c => c.type === 'ingredient');
   const sea = d.costs.filter(c => c.type === 'seasoning');
   let costHtml = '';
@@ -289,10 +287,8 @@ async function openDetail(id) {
   document.getElementById('detailRecipe').innerHTML = (d.recipe || [])
     .map((s, i) => `<div class="recipe-step"><span class="step-num">${i + 1}</span><span>${s}</span></div>`).join('');
 
-  // 从数据库拉评论
   reviews = await loadReviews(id);
   renderReviews();
-
   showView('detail');
 }
 
@@ -353,6 +349,7 @@ async function submitReview() {
     author: '我',
     content: text || '（晒图）',
     image: pendingImage,
+    family_code: FAMILY_CODE,          // ← 写入家庭码
   });
   if (error) { console.error(error); toast('发布失败'); return; }
   input.value = ''; pendingImage = null;
@@ -385,8 +382,10 @@ async function deleteDish() {
   const d = dishById(currentDishId);
   if (!d) return;
   if (!confirm(`确定删除「${d.name}」吗？`)) return;
-  // 外键 on delete cascade，删 dishes 会自动清掉 dish_costs / meal_logs / reviews
-  const { error } = await db.from('dishes').delete().eq('id', currentDishId);
+  // 级联删除：dish_costs / meal_logs / reviews 会随 dishes 自动清（外键 on delete cascade）
+  const { error } = await db.from('dishes').delete()
+    .eq('id', currentDishId)
+    .eq('family_code', FAMILY_CODE);
   if (error) { console.error(error); toast('删除失败'); return; }
   delete orders[currentDishId];
   toast('已删除：' + d.name);
@@ -405,27 +404,23 @@ function renderTotalDishes() {
     order.filter(c => catCount[c]).map(c => `${c} ${catCount[c]} 道`).join(' · ') || '还没有菜品';
 }
 
-// ---------- 10. 家庭同步（原型保留，真实同步靠 Supabase Realtime） ----------
+// ---------- 10. 家庭同步（同步功能保留，实际隔离靠 family_code） ----------
 function genFamilyCode() {
-  familyCode = Array.from({ length: 8 }, () =>
-    'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
-  syncConnected = true;
+  // 显示当前家庭码，方便发给对方
   const el = document.getElementById('syncStatus');
-  el.textContent = `已连接 · 家庭码 ${familyCode}（发给对方即可加入）`;
+  el.textContent = `当前家庭码：${FAMILY_CODE}（对方用带 ?f=${FAMILY_CODE} 的链接打开即可）`;
   el.className = 'sync-status connected';
-  toast('家庭码已生成：' + familyCode);
+  toast('家庭码：' + FAMILY_CODE);
 }
 function joinFamily() {
   const code = prompt('输入对方的 8 位家庭码：');
   if (code) {
-    familyCode = code.toUpperCase(); syncConnected = true;
-    const el = document.getElementById('syncStatus');
-    el.textContent = `已连接 · 家庭码 ${familyCode}`;
-    el.className = 'sync-status connected';
-    toast('已加入家庭');
+    const c = code.trim().toUpperCase();
+    localStorage.setItem('family_code', c);
+    // 把码写进 URL 并刷新，让所有查询切到新码
+    location.href = `${location.pathname}?f=${c}`;
   }
 }
-// 复制菜单文字（导出当前全部菜品，方便换设备时手动导入）
 function copyMenu() {
   const data = dishes.map(d => ({
     name: d.name, category: d.category, image: d.image,
@@ -434,7 +429,6 @@ function copyMenu() {
   navigator.clipboard?.writeText(JSON.stringify(data)).catch(() => {});
   toast('菜单已复制，去微信粘贴给对方');
 }
-// 粘贴导入：跳过同名菜，写入数据库
 async function pasteMenu() {
   const text = prompt('把对方发来的菜单文字粘到这里：');
   if (!text) return;
@@ -449,13 +443,16 @@ async function pasteMenu() {
         color: COLORS[Math.floor(Math.random() * COLORS.length)],
         image: item.image || null,
         recipe: item.recipe || ['（待补充）'],
+        family_code: FAMILY_CODE,      // ← 写入家庭码
       }).select().single();
       if (item.costs?.length) {
         await db.from('dish_costs').insert(
-          item.costs.map(c => ({ ...c, dish_id: row.id })));
+          item.costs.map(c => ({ ...c, dish_id: row.id, family_code: FAMILY_CODE })));
       }
       for (const dateStr of (item.logs || [])) {
-        await db.from('meal_logs').insert({ dish_id: row.id, date: dateStr });
+        await db.from('meal_logs').insert({
+          dish_id: row.id, date: dateStr, family_code: FAMILY_CODE,
+        });
       }
     }
     toast('已导入对方菜单');
@@ -500,7 +497,6 @@ function renderCalendar() {
   const today = new Date();
   const isCurrentMonth = today.getFullYear() === calYear && today.getMonth() === calMonthIdx;
 
-  // 统计这个月每天有几道菜（按 meal_logs 的 date）
   const dayMap = {};
   dishes.forEach(d => d.logs.forEach(dateStr => {
     const [y, m, dd] = dateStr.split('-').map(Number);
@@ -549,9 +545,10 @@ function showPicker() {
     || '<span style="font-size:11px;color:var(--muted)">所有菜都记过了</span>';
 }
 
-// 写 meal_logs，然后重新加载
 async function addLog(dishId, dateStr) {
-  const { error } = await db.from('meal_logs').insert({ dish_id: dishId, date: dateStr });
+  const { error } = await db.from('meal_logs').insert({
+    dish_id: dishId, date: dateStr, family_code: FAMILY_CODE,   // ← 写入家庭码
+  });
   if (error && !String(error.message).includes('duplicate')) {
     console.error(error); toast('记录失败'); return;
   }
@@ -561,7 +558,7 @@ async function addLog(dishId, dateStr) {
 }
 async function removeLog(dishId, dateStr) {
   const { error } = await db.from('meal_logs').delete()
-    .eq('dish_id', dishId).eq('date', dateStr);
+    .eq('dish_id', dishId).eq('date', dateStr).eq('family_code', FAMILY_CODE);
   if (error) { console.error(error); toast('移除失败'); return; }
   await loadDishes();
   renderCalendar(); selectDay(pickerDay); renderStats();
@@ -620,7 +617,6 @@ function renderStats() {
     ...d, filteredLogs: d.logs.filter(l => inRange(l, range)),
   }));
 
-  // 柱状图：频率排行
   const ranked = [...filtered].sort((a, b) => b.filteredLogs.length - a.filteredLogs.length).slice(0, 6);
   const max = ranked[0]?.filteredLogs.length || 1;
   document.getElementById('statChart').innerHTML = ranked.map((d, i) => {
@@ -628,7 +624,6 @@ function renderStats() {
     return `<div class="stat-col ${i === 0 ? 'top' : ''}"><div class="val">${d.filteredLogs.length}</div><div class="bar" style="height:${h}px"></div><div class="lbl">${d.name}</div></div>`;
   }).join('');
 
-  // 环形图：分类占比 + 做饭天数
   const catCount = {};
   filtered.forEach(d => d.filteredLogs.forEach(() => {
     catCount[d.category] = (catCount[d.category] || 0) + 1;
@@ -652,7 +647,7 @@ function renderStats() {
     || '<div style="color:var(--muted)">该范围内没有记录</div>';
 }
 
-// ---------- 13. 添加/编辑菜品表单 ----------
+// ---------- 13. 添加/编辑菜品 ----------
 function openAddModal() {
   editingDishId = null;
   pendingDishImage = null;
@@ -695,11 +690,6 @@ function addCostRow(type, data) {
   container.appendChild(row);
 }
 
-/**
- * 保存菜品：新增或编辑。
- * 新增：先 insert dishes 拿 id，再批量 insert dish_costs。
- * 编辑：update dishes，删掉旧 dish_costs 再插入新的（全量替换，逻辑最简单）。
- */
 async function saveDish() {
   const name = document.getElementById('newName').value.trim();
   const category = document.getElementById('newCategory').value;
@@ -727,11 +717,13 @@ async function saveDish() {
   if (editingDishId) {
     const { error: e1 } = await db.from('dishes').update({
       name, category, recipe, image: pendingDishImage,
-    }).eq('id', editingDishId);
+    }).eq('id', editingDishId).eq('family_code', FAMILY_CODE);
     if (e1) { console.error(e1); toast('保存失败'); return; }
-    await db.from('dish_costs').delete().eq('dish_id', editingDishId);
+    await db.from('dish_costs').delete()
+      .eq('dish_id', editingDishId).eq('family_code', FAMILY_CODE);
     if (costs.length) {
-      await db.from('dish_costs').insert(costs.map(c => ({ ...c, dish_id: editingDishId })));
+      await db.from('dish_costs').insert(
+        costs.map(c => ({ ...c, dish_id: editingDishId, family_code: FAMILY_CODE })));
     }
     toast('已保存修改');
   } else {
@@ -740,10 +732,12 @@ async function saveDish() {
       emoji: EMOJIS[Math.floor(Math.random() * EMOJIS.length)],
       color: COLORS[Math.floor(Math.random() * COLORS.length)],
       image: pendingDishImage, recipe,
+      family_code: FAMILY_CODE,          // ← 写入家庭码
     }).select().single();
     if (e1) { console.error(e1); toast('添加失败'); return; }
     if (costs.length) {
-      await db.from('dish_costs').insert(costs.map(c => ({ ...c, dish_id: data.id })));
+      await db.from('dish_costs').insert(
+        costs.map(c => ({ ...c, dish_id: data.id, family_code: FAMILY_CODE })));
     }
     toast('已添加：' + name);
   }
@@ -751,29 +745,33 @@ async function saveDish() {
   closeAddModal();
   await loadDishes();
   renderMenu();
-  // 如果当前在详情页，刷新详情
   if (currentDishId && document.getElementById('view-detail').classList.contains('active')) {
     openDetail(currentDishId);
   }
 }
 
-// ---------- 14. Realtime 订阅 ----------
-/**
- * 监听四张表的变化，任意一台设备改动数据，另一台几秒内自动刷新。
- * 回调里统一重新 loadDishes，再按当前所在页面重渲染。
- */
+// ---------- 14. Realtime 订阅（也按家庭码过滤） ----------
 function subscribeRealtime() {
   db.channel('family-menu-changes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'dishes' }, async () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'dishes' }, async (payload) => {
+      // 只响应本家庭码的变更
+      const row = payload.new || payload.old || {};
+      if (row.family_code !== FAMILY_CODE) return;
       await loadDishes(); refreshCurrentView();
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'dish_costs' }, async () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'dish_costs' }, async (payload) => {
+      const row = payload.new || payload.old || {};
+      if (row.family_code !== FAMILY_CODE) return;
       await loadDishes(); refreshCurrentView();
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'meal_logs' }, async () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'meal_logs' }, async (payload) => {
+      const row = payload.new || payload.old || {};
+      if (row.family_code !== FAMILY_CODE) return;
       await loadDishes(); refreshCurrentView();
     })
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'reviews' }, async () => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'reviews' }, async (payload) => {
+      const row = payload.new || payload.old || {};
+      if (row.family_code !== FAMILY_CODE) return;
       if (currentDishId && document.getElementById('view-detail').classList.contains('active')) {
         reviews = await loadReviews(currentDishId);
         renderReviews();
@@ -795,5 +793,11 @@ async function init() {
   await loadDishes();
   renderMenu();
   subscribeRealtime();
+  // 如果 URL 里带了家庭码，把它显示在同步卡片上
+  const el = document.getElementById('syncStatus');
+  if (el) {
+    el.textContent = `已连接 · 家庭码 ${FAMILY_CODE}`;
+    el.className = 'sync-status connected';
+  }
 }
 init();
