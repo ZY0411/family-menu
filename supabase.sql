@@ -115,3 +115,11 @@ create index if not exists idx_reviews_family on reviews(family_code);
 -- 4. RLS 策略保持宽松（using true），隔离靠前端强制过滤
 --    如果之前已经建过策略，这里不用重复执行
 --    确认策略存在即可
+
+
+
+-- 把旧家庭码的所有数据迁移到新码
+update dishes    set family_code = '新码' where family_code = '旧码';
+update dish_costs set family_code = '新码' where family_code = '旧码';
+update meal_logs  set family_code = '新码' where family_code = '旧码';
+update reviews    set family_code = '新码' where family_code = '旧码';
